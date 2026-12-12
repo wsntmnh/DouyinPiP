@@ -18,6 +18,7 @@ xcrun clang -arch arm64 -arch arm64e \
   -dynamiclib \
   -install_name @rpath/DouyinPiP.dylib \
   -framework UIKit -framework AVFoundation -framework AVKit -framework Foundation \
+  -framework CoreGraphics -framework QuartzCore \
   -o "$DYLIB_DIR/DouyinPiP.dylib" \
   Tweak.m
 
