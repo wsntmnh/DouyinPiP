@@ -1,21 +1,24 @@
 // DouyinPiP 抖音小窗
-// 独立小插件：给抖音加系统画中画。悬浮「小窗」按钮手动触发，
-// 切 App 时自动小窗（长按按钮开关）。只注入抖音，不改原插件。
+// 独立小插件：给抖音加系统画中画 + 自动连播，和其他插件共存注入。
+// 悬浮「小窗」按钮点一下进画中画；长按按钮打开设置（自动小窗 / 自动连播）。
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AVKit/AVKit.h>
 
-static NSString *const kDPAutoKey = @"douyinpip_auto_enabled";
+static NSString *const kDPAutoPiPKey = @"douyinpip_auto_enabled";
+static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
 
-// 只让按钮接收触摸，其余区域穿透到抖音界面。
+// 只让按钮和设置面板接收触摸，其余区域穿透到抖音界面。
 @interface DPWindow : UIWindow
-@property (nonatomic, weak) UIView *touchView;
+@property (nonatomic, strong) NSMutableArray<UIView *> *touchViews;
 @end
 
 @implementation DPWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (self.touchView && CGRectContainsPoint(self.touchView.frame, point)) {
-        return [super hitTest:point withEvent:event];
+    for (UIView *view in self.touchViews) {
+        if (!view.hidden && CGRectContainsPoint(view.frame, point)) {
+            return [super hitTest:point withEvent:event];
+        }
     }
     return nil;
 }
@@ -25,8 +28,15 @@ static NSString *const kDPAutoKey = @"douyinpip_auto_enabled";
 @property (nonatomic, strong) DPWindow *window;
 @property (nonatomic, strong) UIButton *button;
 @property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, strong) UIView *settingsDim;
+@property (nonatomic, strong) UISwitch *autoPiPSwitch;
+@property (nonatomic, strong) UISwitch *autoPlaySwitch;
 @property (nonatomic, strong) AVPictureInPictureController *pipController;
-@property (nonatomic, assign) BOOL autoEnabled;
+@property (nonatomic, assign) BOOL autoPiPEnabled;
+@property (nonatomic, assign) BOOL autoPlayEnabled;
+@property (nonatomic, strong) NSTimer *autoPlayTimer;
+@property (nonatomic, weak) AVPlayerItem *lastAdvancedItem;
+@property (nonatomic, assign) NSTimeInterval lastAdvanceToastAt;
 @end
 
 @implementation DPManager
@@ -39,14 +49,18 @@ static NSString *const kDPAutoKey = @"douyinpip_auto_enabled";
 }
 
 - (void)setup {
-    NSNumber *saved = [[NSUserDefaults standardUserDefaults] objectForKey:kDPAutoKey];
-    self.autoEnabled = saved ? saved.boolValue : YES;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSNumber *savedPiP = [defaults objectForKey:kDPAutoPiPKey];
+    NSNumber *savedPlay = [defaults objectForKey:kDPAutoPlayKey];
+    self.autoPiPEnabled = savedPiP ? savedPiP.boolValue : YES;
+    self.autoPlayEnabled = savedPlay ? savedPlay.boolValue : YES;
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(appWillResignActive)
                                                  name:UIApplicationWillResignActiveNotification
                                                object:nil];
     [self installWindow];
+    [self updateAutoPlayTimer];
 }
 
 - (UIWindowScene *)activeScene {
@@ -77,6 +91,7 @@ static NSString *const kDPAutoKey = @"douyinpip_auto_enabled";
     self.window.frame = bounds;
     self.window.windowLevel = UIWindowLevelStatusBar + 10;
     self.window.backgroundColor = [UIColor clearColor];
+    self.window.touchViews = [NSMutableArray array];
 
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
     button.frame = CGRectMake(bounds.size.width - 68, bounds.size.height * 0.62, 56, 36);
@@ -97,8 +112,99 @@ static NSString *const kDPAutoKey = @"douyinpip_auto_enabled";
 
     [self.window addSubview:button];
     self.button = button;
-    self.window.touchView = button;
+    [self.window.touchViews addObject:button];
     self.window.hidden = NO;
+    [self showToast:@"抖音小窗已启用，长按按钮打开设置"];
+}
+
+#pragma mark - 设置面板
+
+- (void)showSettings {
+    if (self.settingsDim) {
+        self.settingsDim.hidden = NO;
+        return;
+    }
+    CGRect bounds = self.window.bounds;
+    UIView *dim = [[UIView alloc] initWithFrame:bounds];
+    dim.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(hideSettings)];
+    [dim addGestureRecognizer:tap];
+
+    CGFloat cardWidth = MIN(bounds.size.width - 60, 300);
+    CGFloat cardHeight = 196;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake((bounds.size.width - cardWidth) / 2,
+                                                             (bounds.size.height - cardHeight) / 2,
+                                                             cardWidth, cardHeight)];
+    card.backgroundColor = [UIColor colorWithWhite:0.13 alpha:0.97];
+    card.layer.cornerRadius = 16;
+    // 点卡片本身不关闭
+    UITapGestureRecognizer *cardTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(ignoreTap)];
+    [card addGestureRecognizer:cardTap];
+    [dim addSubview:card];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(20, 16, cardWidth - 40, 24)];
+    title.text = @"抖音小窗设置";
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    [card addSubview:title];
+
+    self.autoPiPSwitch = [self addRowToCard:card y:56
+                                      title:@"切 App 自动小窗"
+                                     action:@selector(autoPiPSwitchChanged:)];
+    self.autoPlaySwitch = [self addRowToCard:card y:104
+                                       title:@"自动连播（播完下一个）"
+                                      action:@selector(autoPlaySwitchChanged:)];
+
+    UIButton *done = [UIButton buttonWithType:UIButtonTypeCustom];
+    done.frame = CGRectMake(20, cardHeight - 52, cardWidth - 40, 40);
+    done.backgroundColor = [UIColor colorWithRed:0.98 green:0.16 blue:0.35 alpha:1.0];
+    done.layer.cornerRadius = 10;
+    [done setTitle:@"完成" forState:UIControlStateNormal];
+    [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    done.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+    [done addTarget:self action:@selector(hideSettings) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:done];
+
+    [self.window addSubview:dim];
+    [self.window.touchViews addObject:dim];
+    self.settingsDim = dim;
+    [self refreshSwitches];
+}
+
+- (UISwitch *)addRowToCard:(UIView *)card y:(CGFloat)y title:(NSString *)title action:(SEL)action {
+    CGFloat cardWidth = card.bounds.size.width;
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(20, y, cardWidth - 100, 32)];
+    label.text = title;
+    label.textColor = [UIColor whiteColor];
+    label.font = [UIFont systemFontOfSize:15];
+    [card addSubview:label];
+    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(cardWidth - 71, y, 51, 32)];
+    sw.onTintColor = [UIColor colorWithRed:0.98 green:0.16 blue:0.35 alpha:1.0];
+    [sw addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+    [card addSubview:sw];
+    return sw;
+}
+
+- (void)ignoreTap {}
+
+- (void)refreshSwitches {
+    self.autoPiPSwitch.on = self.autoPiPEnabled;
+    self.autoPlaySwitch.on = self.autoPlayEnabled;
+}
+
+- (void)hideSettings {
+    self.settingsDim.hidden = YES;
+}
+
+- (void)autoPiPSwitchChanged:(UISwitch *)sw {
+    self.autoPiPEnabled = sw.isOn;
+    [[NSUserDefaults standardUserDefaults] setBool:sw.isOn forKey:kDPAutoPiPKey];
+}
+
+- (void)autoPlaySwitchChanged:(UISwitch *)sw {
+    self.autoPlayEnabled = sw.isOn;
+    [[NSUserDefaults standardUserDefaults] setBool:sw.isOn forKey:kDPAutoPlayKey];
+    [self updateAutoPlayTimer];
 }
 
 #pragma mark - 找当前播放的 AVPlayerLayer
@@ -182,6 +288,92 @@ static void DPCollectPlayerLayers(CALayer *layer, NSMutableArray<AVPlayerLayer *
     completionHandler(YES);
 }
 
+#pragma mark - 自动连播
+
+- (void)updateAutoPlayTimer {
+    [self.autoPlayTimer invalidate];
+    self.autoPlayTimer = nil;
+    if (!self.autoPlayEnabled) return;
+    self.autoPlayTimer = [NSTimer timerWithTimeInterval:0.5
+                                                 target:self
+                                               selector:@selector(autoPlayTick)
+                                               userInfo:nil
+                                                repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.autoPlayTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)autoPlayTick {
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    if (self.pipController.isPictureInPictureActive) return;
+    AVPlayerLayer *layer = [self bestPlayerLayerPlayingOnly:YES];
+    AVPlayer *player = layer.player;
+    AVPlayerItem *item = player.currentItem;
+    if (!item) return;
+    CMTime durationTime = item.duration;
+    if (!CMTIME_IS_NUMERIC(durationTime)) return; // 直播等无限时长不连播
+    NSTimeInterval duration = CMTimeGetSeconds(durationTime);
+    NSTimeInterval current = CMTimeGetSeconds(player.currentTime);
+    if (duration < 3 || current < 0) return;
+    if (current < duration - 2.0) {
+        if (self.lastAdvancedItem == item) self.lastAdvancedItem = nil;
+        return;
+    }
+    if (duration - current > 0.7) return;
+    if (self.lastAdvancedItem == item) return;
+    self.lastAdvancedItem = item;
+    [self advanceToNextVideo];
+}
+
+static void DPCollectScrollViews(UIView *view, NSMutableArray<UIScrollView *> *out) {
+    if ([view isKindOfClass:[UIScrollView class]]) {
+        [out addObject:(UIScrollView *)view];
+    }
+    for (UIView *sub in view.subviews) {
+        DPCollectScrollViews(sub, out);
+    }
+}
+
+- (UIScrollView *)feedScrollView {
+    NSMutableArray<UIScrollView *> *scrollViews = [NSMutableArray array];
+    for (UIWindow *win in [self allWindows]) {
+        if (win == self.window) continue;
+        DPCollectScrollViews(win, scrollViews);
+    }
+    CGRect screen = [UIScreen mainScreen].bounds;
+    UIScrollView *best = nil;
+    CGFloat bestHeight = 0;
+    for (UIScrollView *sv in scrollViews) {
+        if (!sv.pagingEnabled || sv.hidden || sv.alpha < 0.05) continue;
+        if (sv.contentSize.height <= sv.bounds.size.height * 1.5) continue;
+        if (sv.bounds.size.height < screen.size.height * 0.6) continue;
+        CGRect frame = [sv convertRect:sv.bounds toView:nil];
+        if (!CGRectIntersectsRect(frame, screen)) continue;
+        if (sv.bounds.size.height > bestHeight) {
+            bestHeight = sv.bounds.size.height;
+            best = sv;
+        }
+    }
+    return best;
+}
+
+- (void)advanceToNextVideo {
+    UIScrollView *feed = [self feedScrollView];
+    if (!feed) {
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (now - self.lastAdvanceToastAt > 30) {
+            self.lastAdvanceToastAt = now;
+            [self showToast:@"自动连播：没找到视频列表"];
+        }
+        return;
+    }
+    CGFloat pageHeight = feed.bounds.size.height;
+    CGFloat currentPage = round(feed.contentOffset.y / pageHeight);
+    CGFloat targetY = (currentPage + 1) * pageHeight;
+    CGFloat maxY = feed.contentSize.height - pageHeight;
+    if (targetY > maxY) targetY = maxY;
+    [feed setContentOffset:CGPointMake(feed.contentOffset.x, targetY) animated:YES];
+}
+
 #pragma mark - 交互
 
 - (void)buttonTapped {
@@ -206,13 +398,12 @@ static void DPCollectPlayerLayers(CALayer *layer, NSMutableArray<AVPlayerLayer *
 
 - (void)buttonLongPressed:(UILongPressGestureRecognizer *)press {
     if (press.state != UIGestureRecognizerStateBegan) return;
-    self.autoEnabled = !self.autoEnabled;
-    [[NSUserDefaults standardUserDefaults] setBool:self.autoEnabled forKey:kDPAutoKey];
-    [self showToast:self.autoEnabled ? @"切 App 自动小窗：开" : @"切 App 自动小窗：关"];
+    [self refreshSwitches];
+    [self showSettings];
 }
 
 - (void)appWillResignActive {
-    if (!self.autoEnabled) return;
+    if (!self.autoPiPEnabled) return;
     [self startPiPWithToast:NO playingOnly:YES];
 }
 
