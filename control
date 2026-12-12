@@ -1,0 +1,9 @@
+Package: com.shidongliang.douyinpip
+Name: 抖音小窗
+Description: 给抖音加系统画中画：悬浮小窗按钮，切 App 自动小窗
+Maintainer: Ws
+Author: Ws
+Section: Tweaks
+Depends: firmware (>= 14.0), mobilesubstrate | org.coolstar.libhooker | ellekit
+Architecture: iphoneos-arm64
+Version: 1.0.0
