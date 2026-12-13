@@ -54,6 +54,46 @@ static void DPSwizzle(Class cls, SEL original, SEL swizzled) {
     if (o && s) method_exchangeImplementations(o, s);
 }
 
+// 抖音自带自动连播（AWEFeedIPhoneAutoPlayManager），DYYY 就是打开它的开关。
+// 我们 hook isAutoPlayOpen：我们的连播开关开着时恒返回 YES。
+static BOOL (*DPOrigIsAutoPlayOpen)(id, SEL);
+static BOOL (*DPOrigHasAutoPlaySwitch)(id, SEL);
+static BOOL DPNativeAutoPlayFound;
+
+@class DPManager;
+@interface DPManager (DPForward)
+@property (nonatomic, assign) BOOL autoPlayEnabled;
++ (instancetype)shared;
+@end
+
+static BOOL DPIsAutoPlayOpen(id self, SEL _cmd) {
+    if ([DPManager shared].autoPlayEnabled) return YES;
+    return DPOrigIsAutoPlayOpen ? DPOrigIsAutoPlayOpen(self, _cmd) : NO;
+}
+
+static BOOL DPHasAutoPlaySwitch(id self, SEL _cmd) {
+    if ([DPManager shared].autoPlayEnabled) return YES;
+    return DPOrigHasAutoPlaySwitch ? DPOrigHasAutoPlaySwitch(self, _cmd) : NO;
+}
+
+static void DPInstallNativeAutoPlayHook(void) {
+    Class cls = NSClassFromString(@"AWEFeedIPhoneAutoPlayManager");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, @selector(isAutoPlayOpen));
+    if (!m) m = class_getClassMethod(cls, @selector(isAutoPlayOpen));
+    if (m) {
+        DPOrigIsAutoPlayOpen = (BOOL (*)(id, SEL))method_getImplementation(m);
+        method_setImplementation(m, (IMP)DPIsAutoPlayOpen);
+        DPNativeAutoPlayFound = YES;
+    }
+    Method h = class_getInstanceMethod(cls, @selector(hasIphoneAutoPlaySwitch));
+    if (!h) h = class_getClassMethod(cls, @selector(hasIphoneAutoPlaySwitch));
+    if (h) {
+        DPOrigHasAutoPlaySwitch = (BOOL (*)(id, SEL))method_getImplementation(h);
+        method_setImplementation(h, (IMP)DPHasAutoPlaySwitch);
+    }
+}
+
 // 只让设置面板接收触摸，其余区域穿透到抖音界面。
 @interface DPWindow : UIWindow
 @property (nonatomic, strong) NSMutableArray<UIView *> *touchViews;
@@ -98,6 +138,7 @@ static void DPSwizzle(Class cls, SEL original, SEL swizzled) {
 }
 
 - (void)setup {
+    if (!DPNativeAutoPlayFound) DPInstallNativeAutoPlayHook();
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSNumber *savedPiP = [defaults objectForKey:kDPAutoPiPKey];
     NSNumber *savedPlay = [defaults objectForKey:kDPAutoPlayKey];
@@ -465,6 +506,8 @@ static void DPCollectPlayerLayers(CALayer *layer, NSMutableArray<AVPlayerLayer *
 }
 
 - (void)autoPlayTick {
+    // 原生连播已 hook 时不用滚动兜底，免得跳两个。
+    if (DPNativeAutoPlayFound) return;
     if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
     if (self.pipController.isPictureInPictureActive) return;
     AVPlayer *player = [self bestPlayerPlayingOnly:YES];
@@ -554,8 +597,9 @@ static void DPCollectScrollViews(UIView *view, NSMutableArray<UIScrollView *> *o
         if (win == self.window) continue;
         DPCollectPlayerLayers(win.layer, layers);
     }
-    return [NSString stringWithFormat:@"检测：捕获播放器 %ld 个（播放中 %ld），播放器层 %ld 个\n视频列表：%@　画中画支持：%@",
+    return [NSString stringWithFormat:@"检测：捕获播放器 %ld 个（播放中 %ld），播放器层 %ld 个\n连播：%@　视频列表：%@　画中画支持：%@",
             (long)captured, (long)capturedPlaying, (long)layers.count,
+            DPNativeAutoPlayFound ? @"原生" : @"滚动兜底",
             [self feedScrollView] ? @"找到" : @"没找到",
             [AVPictureInPictureController isPictureInPictureSupported] ? @"是" : @"否"];
 }
@@ -620,6 +664,7 @@ __attribute__((constructor)) static void DPInit(void) {
     DPSwizzle([AVPlayer class], @selector(initWithURL:), @selector(dp_initWithURL:));
     DPSwizzle([AVPlayer class], @selector(replaceCurrentItemWithPlayerItem:),
               @selector(dp_replaceCurrentItemWithPlayerItem:));
+    DPInstallNativeAutoPlayHook();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [[DPManager shared] setup];
