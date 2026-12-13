@@ -32,6 +32,7 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
 @property (nonatomic, strong) UITapGestureRecognizer *settingsDimTapGesture;
 @property (nonatomic, strong) UISwitch *autoPiPSwitch;
 @property (nonatomic, strong) UISwitch *autoPlaySwitch;
+@property (nonatomic, strong) UILabel *diagnosticLabel;
 @property (nonatomic, strong) AVPictureInPictureController *pipController;
 @property (nonatomic, assign) BOOL autoPiPEnabled;
 @property (nonatomic, assign) BOOL autoPlayEnabled;
@@ -103,7 +104,7 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
     for (UIWindow *win in [self allWindows]) {
         [self attachSettingsGestureToWindow:win];
     }
-    [self showToast:@"抖音小窗已启用，双指双击打开设置"];
+    [self showToast:[NSString stringWithFormat:@"抖音小窗已启用，双指双击打开设置\n%@", [self diagnosticText]]];
 }
 
 #pragma mark - 双指双击打开设置
@@ -145,6 +146,8 @@ static const void *kDPGestureAttachedKey = &kDPGestureAttachedKey;
 #pragma mark - 设置面板
 
 - (void)showSettings {
+    [self refreshSwitches];
+    self.diagnosticLabel.text = [self diagnosticText];
     if (self.settingsDim) {
         self.settingsDim.hidden = NO;
         return;
@@ -158,7 +161,7 @@ static const void *kDPGestureAttachedKey = &kDPGestureAttachedKey;
     [dim addGestureRecognizer:tap];
 
     CGFloat cardWidth = MIN(bounds.size.width - 60, 300);
-    CGFloat cardHeight = 196;
+    CGFloat cardHeight = 312;
     UIView *card = [[UIView alloc] initWithFrame:CGRectMake((bounds.size.width - cardWidth) / 2,
                                                              (bounds.size.height - cardHeight) / 2,
                                                              cardWidth, cardHeight)];
@@ -180,6 +183,24 @@ static const void *kDPGestureAttachedKey = &kDPGestureAttachedKey;
     self.autoPlaySwitch = [self addRowToCard:card y:104
                                        title:@"自动连播（播完下一个）"
                                       action:@selector(autoPlaySwitchChanged:)];
+
+    UILabel *diag = [[UILabel alloc] initWithFrame:CGRectMake(20, 148, cardWidth - 40, 52)];
+    diag.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+    diag.font = [UIFont systemFontOfSize:13];
+    diag.numberOfLines = 0;
+    [card addSubview:diag];
+    self.diagnosticLabel = diag;
+    diag.text = [self diagnosticText];
+
+    UIButton *test = [UIButton buttonWithType:UIButtonTypeCustom];
+    test.frame = CGRectMake(20, 206, cardWidth - 40, 40);
+    test.backgroundColor = [UIColor colorWithWhite:0.25 alpha:1.0];
+    test.layer.cornerRadius = 10;
+    [test setTitle:@"立即小窗测试" forState:UIControlStateNormal];
+    [test setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    test.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+    [test addTarget:self action:@selector(testPiPTapped) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:test];
 
     UIButton *done = [UIButton buttonWithType:UIButtonTypeCustom];
     done.frame = CGRectMake(20, cardHeight - 52, cardWidth - 40, 40);
@@ -407,6 +428,40 @@ static void DPCollectScrollViews(UIView *view, NSMutableArray<UIScrollView *> *o
     CGFloat maxY = feed.contentSize.height - pageHeight;
     if (targetY > maxY) targetY = maxY;
     [feed setContentOffset:CGPointMake(feed.contentOffset.x, targetY) animated:YES];
+}
+
+#pragma mark - 诊断
+
+- (NSString *)diagnosticText {
+    NSMutableArray<AVPlayerLayer *> *layers = [NSMutableArray array];
+    for (UIWindow *win in [self allWindows]) {
+        if (win == self.window) continue;
+        DPCollectPlayerLayers(win.layer, layers);
+    }
+    CGRect screen = [UIScreen mainScreen].bounds;
+    NSInteger withItem = 0, playing = 0, visible = 0;
+    for (AVPlayerLayer *layer in layers) {
+        AVPlayer *player = layer.player;
+        if (!player || !player.currentItem) continue;
+        withItem++;
+        if (player.rate > 0) playing++;
+        if (layer.hidden || layer.opacity < 0.05) continue;
+        CGRect frame = [layer convertRect:layer.bounds toLayer:nil];
+        CGRect inter = CGRectIntersection(frame, screen);
+        if (!CGRectIsNull(inter) && inter.size.width >= 50 && inter.size.height >= 50) visible++;
+    }
+    return [NSString stringWithFormat:@"检测：播放器层 %ld 个，有内容 %ld，播放中 %ld，可见 %ld\n视频列表：%@　画中画支持：%@",
+            (long)layers.count, (long)withItem, (long)playing, (long)visible,
+            [self feedScrollView] ? @"找到" : @"没找到",
+            [AVPictureInPictureController isPictureInPictureSupported] ? @"是" : @"否"];
+}
+
+- (void)testPiPTapped {
+    [self hideSettings];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self startPiPWithToast:YES playingOnly:NO];
+    });
 }
 
 #pragma mark - 交互
