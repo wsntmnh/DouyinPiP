@@ -9,6 +9,51 @@
 static NSString *const kDPAutoPiPKey = @"douyinpip_auto_enabled";
 static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
 
+// 抖音不用 AVPlayerLayer 渲染（界面层级里找不到），改抓它创建的
+// AVPlayer 实例：hook 创建/换片方法登记，画中画和连播都用抓到的播放器。
+static NSPointerArray *DPPlayers;
+static const void *kDPLastSeenKey = &kDPLastSeenKey;
+
+static void DPRegisterPlayer(AVPlayer *player) {
+    if (!player || !DPPlayers) return;
+    @synchronized (DPPlayers) {
+        BOOL exists = NO;
+        for (id p in DPPlayers.allObjects) {
+            if (p == player) { exists = YES; break; }
+        }
+        if (!exists) [DPPlayers addPointer:(__bridge void *)player];
+        objc_setAssociatedObject(player, kDPLastSeenKey,
+                                 @([NSDate timeIntervalSinceReferenceDate]),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+@interface AVPlayer (DouyinPiP)
+@end
+
+@implementation AVPlayer (DouyinPiP)
+- (instancetype)dp_initWithPlayerItem:(AVPlayerItem *)item {
+    AVPlayer *player = [self dp_initWithPlayerItem:item];
+    DPRegisterPlayer(player);
+    return player;
+}
+- (instancetype)dp_initWithURL:(NSURL *)url {
+    AVPlayer *player = [self dp_initWithURL:url];
+    DPRegisterPlayer(player);
+    return player;
+}
+- (void)dp_replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item {
+    [self dp_replaceCurrentItemWithPlayerItem:item];
+    DPRegisterPlayer(self);
+}
+@end
+
+static void DPSwizzle(Class cls, SEL original, SEL swizzled) {
+    Method o = class_getInstanceMethod(cls, original);
+    Method s = class_getInstanceMethod(cls, swizzled);
+    if (o && s) method_exchangeImplementations(o, s);
+}
+
 // 只让设置面板接收触摸，其余区域穿透到抖音界面。
 @interface DPWindow : UIWindow
 @property (nonatomic, strong) NSMutableArray<UIView *> *touchViews;
@@ -34,6 +79,7 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
 @property (nonatomic, strong) UISwitch *autoPlaySwitch;
 @property (nonatomic, strong) UILabel *diagnosticLabel;
 @property (nonatomic, strong) AVPictureInPictureController *pipController;
+@property (nonatomic, strong) AVPlayerLayer *pipLayer;
 @property (nonatomic, assign) BOOL autoPiPEnabled;
 @property (nonatomic, assign) BOOL autoPlayEnabled;
 @property (nonatomic, strong) NSTimer *autoPlayTimer;
@@ -311,6 +357,29 @@ static void DPCollectPlayerLayers(CALayer *layer, NSMutableArray<AVPlayerLayer *
     return best;
 }
 
+// 优先用 hook 抓到的播放器（正在播放、最近活跃的），没有再退回界面层级。
+- (AVPlayer *)bestPlayerPlayingOnly:(BOOL)playingOnly {
+    AVPlayer *best = nil;
+    NSTimeInterval bestScore = -1;
+    @synchronized (DPPlayers) {
+        for (AVPlayer *player in DPPlayers.allObjects) {
+            if (!player.currentItem) continue;
+            if (playingOnly && player.rate <= 0) continue;
+            NSTimeInterval seen = [objc_getAssociatedObject(player, kDPLastSeenKey) doubleValue];
+            NSTimeInterval score = seen + (player.rate > 0 ? 1e12 : 0);
+            if (score > bestScore) {
+                bestScore = score;
+                best = player;
+            }
+        }
+    }
+    if (!best) {
+        best = [self bestPlayerLayerPlayingOnly:playingOnly].player;
+    }
+    if (best && best.rate > 0) DPRegisterPlayer(best);
+    return best;
+}
+
 #pragma mark - 画中画
 
 - (void)startPiPWithToast:(BOOL)toast playingOnly:(BOOL)playingOnly {
@@ -319,13 +388,39 @@ static void DPCollectPlayerLayers(CALayer *layer, NSMutableArray<AVPlayerLayer *
         if (toast) [self showToast:@"此设备不支持画中画"];
         return;
     }
-    AVPlayerLayer *layer = [self bestPlayerLayerPlayingOnly:playingOnly];
-    if (!layer) {
-        if (toast) [self showToast:@"没找到正在播放的视频"];
+    AVPlayer *player = [self bestPlayerPlayingOnly:playingOnly];
+    if (!player) {
+        if (toast) [self showToast:@"没找到播放器（抖音可能没用系统播放器）"];
         return;
     }
-    if (!self.pipController || self.pipController.playerLayer != layer) {
-        self.pipController = [[AVPictureInPictureController alloc] initWithPlayerLayer:layer];
+    // 用抓到的播放器自建一层，塞到抖音主窗口最底层（画面相同，看不出来），
+    // 系统画中画从这一层开。
+    UIWindow *host = nil;
+    for (UIWindow *win in [self allWindows]) {
+        if (win != self.window && win.isKeyWindow) { host = win; break; }
+    }
+    if (!host) {
+        for (UIWindow *win in [self allWindows]) {
+            if (win != self.window) { host = win; break; }
+        }
+    }
+    if (!host) {
+        if (toast) [self showToast:@"没找到抖音窗口"];
+        return;
+    }
+    if (!self.pipLayer || self.pipLayer.player != player) {
+        [self.pipLayer removeFromSuperlayer];
+        self.pipLayer = [AVPlayerLayer playerLayerWithPlayer:player];
+        self.pipLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+        self.pipController = nil;
+    }
+    self.pipLayer.frame = host.bounds;
+    if (self.pipLayer.superlayer != host.layer) {
+        [self.pipLayer removeFromSuperlayer];
+        [host.layer insertSublayer:self.pipLayer atIndex:0];
+    }
+    if (!self.pipController) {
+        self.pipController = [[AVPictureInPictureController alloc] initWithPlayerLayer:self.pipLayer];
         self.pipController.delegate = self;
         if (@available(iOS 14.2, *)) {
             self.pipController.canStartPictureInPictureAutomaticallyFromInline = NO;
@@ -334,9 +429,20 @@ static void DPCollectPlayerLayers(CALayer *layer, NSMutableArray<AVPlayerLayer *
     [self.pipController startPictureInPicture];
 }
 
+- (void)cleanupPiP {
+    [self.pipLayer removeFromSuperlayer];
+    self.pipLayer = nil;
+    self.pipController = nil;
+}
+
 - (void)pictureInPictureController:(AVPictureInPictureController *)controller
     failedToStartPictureInPictureWithError:(NSError *)error {
     [self showToast:[NSString stringWithFormat:@"小窗启动失败：%@", error.localizedDescription]];
+    [self cleanupPiP];
+}
+
+- (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)controller {
+    [self cleanupPiP];
 }
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)controller
@@ -361,8 +467,7 @@ static void DPCollectPlayerLayers(CALayer *layer, NSMutableArray<AVPlayerLayer *
 - (void)autoPlayTick {
     if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
     if (self.pipController.isPictureInPictureActive) return;
-    AVPlayerLayer *layer = [self bestPlayerLayerPlayingOnly:YES];
-    AVPlayer *player = layer.player;
+    AVPlayer *player = [self bestPlayerPlayingOnly:YES];
     AVPlayerItem *item = player.currentItem;
     if (!item) return;
     CMTime durationTime = item.duration;
@@ -397,15 +502,18 @@ static void DPCollectScrollViews(UIView *view, NSMutableArray<UIScrollView *> *o
     }
     CGRect screen = [UIScreen mainScreen].bounds;
     UIScrollView *best = nil;
-    CGFloat bestHeight = 0;
+    CGFloat bestScore = 0;
     for (UIScrollView *sv in scrollViews) {
-        if (!sv.pagingEnabled || sv.hidden || sv.alpha < 0.05) continue;
+        // 抖音视频列表可能不用系统分页（pagingEnabled 关），不能拿它当门槛；
+        // 只要求够高、内容够长、竖向可滚，分页的优先。
+        if (sv.hidden || sv.alpha < 0.05) continue;
         if (sv.contentSize.height <= sv.bounds.size.height * 1.5) continue;
         if (sv.bounds.size.height < screen.size.height * 0.6) continue;
         CGRect frame = [sv convertRect:sv.bounds toView:nil];
         if (!CGRectIntersectsRect(frame, screen)) continue;
-        if (sv.bounds.size.height > bestHeight) {
-            bestHeight = sv.bounds.size.height;
+        CGFloat score = sv.bounds.size.height + (sv.pagingEnabled ? screen.size.height : 0);
+        if (score > bestScore) {
+            bestScore = score;
             best = sv;
         }
     }
@@ -433,25 +541,21 @@ static void DPCollectScrollViews(UIView *view, NSMutableArray<UIScrollView *> *o
 #pragma mark - 诊断
 
 - (NSString *)diagnosticText {
+    NSInteger captured = 0, capturedPlaying = 0;
+    @synchronized (DPPlayers) {
+        for (AVPlayer *player in DPPlayers.allObjects) {
+            if (!player.currentItem) continue;
+            captured++;
+            if (player.rate > 0) capturedPlaying++;
+        }
+    }
     NSMutableArray<AVPlayerLayer *> *layers = [NSMutableArray array];
     for (UIWindow *win in [self allWindows]) {
         if (win == self.window) continue;
         DPCollectPlayerLayers(win.layer, layers);
     }
-    CGRect screen = [UIScreen mainScreen].bounds;
-    NSInteger withItem = 0, playing = 0, visible = 0;
-    for (AVPlayerLayer *layer in layers) {
-        AVPlayer *player = layer.player;
-        if (!player || !player.currentItem) continue;
-        withItem++;
-        if (player.rate > 0) playing++;
-        if (layer.hidden || layer.opacity < 0.05) continue;
-        CGRect frame = [layer convertRect:layer.bounds toLayer:nil];
-        CGRect inter = CGRectIntersection(frame, screen);
-        if (!CGRectIsNull(inter) && inter.size.width >= 50 && inter.size.height >= 50) visible++;
-    }
-    return [NSString stringWithFormat:@"检测：播放器层 %ld 个，有内容 %ld，播放中 %ld，可见 %ld\n视频列表：%@　画中画支持：%@",
-            (long)layers.count, (long)withItem, (long)playing, (long)visible,
+    return [NSString stringWithFormat:@"检测：捕获播放器 %ld 个（播放中 %ld），播放器层 %ld 个\n视频列表：%@　画中画支持：%@",
+            (long)captured, (long)capturedPlaying, (long)layers.count,
             [self feedScrollView] ? @"找到" : @"没找到",
             [AVPictureInPictureController isPictureInPictureSupported] ? @"是" : @"否"];
 }
@@ -510,6 +614,12 @@ static void DPCollectScrollViews(UIView *view, NSMutableArray<UIScrollView *> *o
 @end
 
 __attribute__((constructor)) static void DPInit(void) {
+    // 尽早 hook，免得抖音先创建的播放器抓不到。
+    DPPlayers = [NSPointerArray weakObjectsPointerArray];
+    DPSwizzle([AVPlayer class], @selector(initWithPlayerItem:), @selector(dp_initWithPlayerItem:));
+    DPSwizzle([AVPlayer class], @selector(initWithURL:), @selector(dp_initWithURL:));
+    DPSwizzle([AVPlayer class], @selector(replaceCurrentItemWithPlayerItem:),
+              @selector(dp_replaceCurrentItemWithPlayerItem:));
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [[DPManager shared] setup];
