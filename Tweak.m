@@ -1,14 +1,15 @@
 // DouyinPiP 抖音小窗
 // 独立小插件：给抖音加系统画中画 + 自动连播，和其他插件共存注入。
-// 悬浮「小窗」按钮点一下进画中画；长按按钮打开设置（自动小窗 / 自动连播）。
+// 无悬浮按钮：切 App 自动小窗、播完自动连播，双指双击屏幕打开设置。
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AVKit/AVKit.h>
+#import <objc/runtime.h>
 
 static NSString *const kDPAutoPiPKey = @"douyinpip_auto_enabled";
 static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
 
-// 只让按钮和设置面板接收触摸，其余区域穿透到抖音界面。
+// 只让设置面板接收触摸，其余区域穿透到抖音界面。
 @interface DPWindow : UIWindow
 @property (nonatomic, strong) NSMutableArray<UIView *> *touchViews;
 @end
@@ -24,9 +25,8 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
 }
 @end
 
-@interface DPManager : NSObject <AVPictureInPictureControllerDelegate>
+@interface DPManager : NSObject <AVPictureInPictureControllerDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) DPWindow *window;
-@property (nonatomic, strong) UIButton *button;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, strong) UIView *settingsDim;
 @property (nonatomic, strong) UISwitch *autoPiPSwitch;
@@ -37,6 +37,7 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
 @property (nonatomic, strong) NSTimer *autoPlayTimer;
 @property (nonatomic, weak) AVPlayerItem *lastAdvancedItem;
 @property (nonatomic, assign) NSTimeInterval lastAdvanceToastAt;
+@property (nonatomic, assign) NSUInteger toastGeneration;
 @end
 
 @implementation DPManager
@@ -58,6 +59,10 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(appWillResignActive)
                                                  name:UIApplicationWillResignActiveNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(windowBecameKey:)
+                                                 name:UIWindowDidBecomeKeyNotification
                                                object:nil];
     [self installWindow];
     [self updateAutoPlayTimer];
@@ -92,29 +97,48 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
     self.window.windowLevel = UIWindowLevelStatusBar + 10;
     self.window.backgroundColor = [UIColor clearColor];
     self.window.touchViews = [NSMutableArray array];
-
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    button.frame = CGRectMake(bounds.size.width - 68, bounds.size.height * 0.62, 56, 36);
-    button.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
-    button.layer.cornerRadius = 18;
-    button.layer.borderWidth = 0.5;
-    button.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.35].CGColor;
-    [button setTitle:@"小窗" forState:UIControlStateNormal];
-    [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    button.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    [button addTarget:self action:@selector(buttonTapped) forControlEvents:UIControlEventTouchUpInside];
-
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(buttonPanned:)];
-    [button addGestureRecognizer:pan];
-    UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(buttonLongPressed:)];
-    press.minimumPressDuration = 0.6;
-    [button addGestureRecognizer:press];
-
-    [self.window addSubview:button];
-    self.button = button;
-    [self.window.touchViews addObject:button];
     self.window.hidden = NO;
-    [self showToast:@"抖音小窗已启用，长按按钮打开设置"];
+
+    for (UIWindow *win in [self allWindows]) {
+        [self attachSettingsGestureToWindow:win];
+    }
+    [self showToast:@"抖音小窗已启用，双指双击打开设置"];
+}
+
+#pragma mark - 双指双击打开设置
+
+static const void *kDPGestureAttachedKey = &kDPGestureAttachedKey;
+
+- (void)windowBecameKey:(NSNotification *)note {
+    UIWindow *win = note.object;
+    if ([win isKindOfClass:[UIWindow class]]) {
+        [self attachSettingsGestureToWindow:win];
+    }
+}
+
+- (void)attachSettingsGestureToWindow:(UIWindow *)win {
+    if (!win || win == self.window) return;
+    if (objc_getAssociatedObject(win, kDPGestureAttachedKey)) return;
+    objc_setAssociatedObject(win, kDPGestureAttachedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                          action:@selector(settingsGestureFired:)];
+    tap.numberOfTouchesRequired = 2;
+    tap.numberOfTapsRequired = 2;
+    tap.cancelsTouchesInView = NO;
+    tap.delegate = self;
+    [win addGestureRecognizer:tap];
+}
+
+- (void)settingsGestureFired:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateRecognized) return;
+    [self refreshSwitches];
+    [self showSettings];
+}
+
+// 与抖音自身手势同时识别，不挡正常操作。
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
 }
 
 #pragma mark - 设置面板
@@ -128,6 +152,7 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
     UIView *dim = [[UIView alloc] initWithFrame:bounds];
     dim.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(hideSettings)];
+    tap.delegate = self;
     [dim addGestureRecognizer:tap];
 
     CGFloat cardWidth = MIN(bounds.size.width - 60, 300);
@@ -137,9 +162,8 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
                                                              cardWidth, cardHeight)];
     card.backgroundColor = [UIColor colorWithWhite:0.13 alpha:0.97];
     card.layer.cornerRadius = 16;
-    // 点卡片本身不关闭
-    UITapGestureRecognizer *cardTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(ignoreTap)];
-    [card addGestureRecognizer:cardTap];
+    // 点卡片本身不关闭：靠下面 gestureRecognizer:shouldReceiveTouch:
+    // 只让直接点在遮罩上的触摸触发关闭，卡片/开关/按钮上的不触发。
     [dim addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(20, 16, cardWidth - 40, 24)];
@@ -185,7 +209,13 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
     return sw;
 }
 
-- (void)ignoreTap {}
+// 设置面板的遮罩点按只在直接点中遮罩本身时关闭；
+// 点卡片、开关或「完成」按钮时触摸的 view 不是遮罩，不关闭，
+// 免得拨开关时面板被误关（1.1.0 的问题，开关状态本身会保存）。
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    return touch.view == self.settingsDim;
+}
 
 - (void)refreshSwitches {
     self.autoPiPSwitch.on = self.autoPiPEnabled;
@@ -376,32 +406,6 @@ static void DPCollectScrollViews(UIView *view, NSMutableArray<UIScrollView *> *o
 
 #pragma mark - 交互
 
-- (void)buttonTapped {
-    if (self.pipController.isPictureInPictureActive) {
-        [self.pipController stopPictureInPicture];
-    } else {
-        [self startPiPWithToast:YES playingOnly:NO];
-    }
-}
-
-- (void)buttonPanned:(UIPanGestureRecognizer *)pan {
-    CGPoint delta = [pan translationInView:self.window];
-    CGRect frame = self.button.frame;
-    frame.origin.x += delta.x;
-    frame.origin.y += delta.y;
-    CGRect bounds = self.window.bounds;
-    frame.origin.x = MIN(MAX(frame.origin.x, 0), bounds.size.width - frame.size.width);
-    frame.origin.y = MIN(MAX(frame.origin.y, 40), bounds.size.height - frame.size.height - 20);
-    self.button.frame = frame;
-    [pan setTranslation:CGPointZero inView:self.window];
-}
-
-- (void)buttonLongPressed:(UILongPressGestureRecognizer *)press {
-    if (press.state != UIGestureRecognizerStateBegan) return;
-    [self refreshSwitches];
-    [self showSettings];
-}
-
 - (void)appWillResignActive {
     if (!self.autoPiPEnabled) return;
     [self startPiPWithToast:NO playingOnly:YES];
@@ -434,8 +438,11 @@ static void DPCollectScrollViews(UIView *view, NSMutableArray<UIScrollView *> *o
                                        width, height);
     self.toastLabel.alpha = 0;
     [UIView animateWithDuration:0.2 animations:^{ self.toastLabel.alpha = 1; }];
+    // 连续弹提示时，旧提示的淡出定时器不能把新提示提前淡掉。
+    NSUInteger generation = ++self.toastGeneration;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
+        if (generation != self.toastGeneration) return;
         [UIView animateWithDuration:0.3 animations:^{ self.toastLabel.alpha = 0; }];
     });
 }
