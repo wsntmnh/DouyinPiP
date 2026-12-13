@@ -59,20 +59,15 @@ static void DPSwizzle(Class cls, SEL original, SEL swizzled) {
 static BOOL (*DPOrigIsAutoPlayOpen)(id, SEL);
 static BOOL (*DPOrigHasAutoPlaySwitch)(id, SEL);
 static BOOL DPNativeAutoPlayFound;
-
-@class DPManager;
-@interface DPManager (DPForward)
-@property (nonatomic, assign) BOOL autoPlayEnabled;
-+ (instancetype)shared;
-@end
+static BOOL DPAutoPlayEnabledFlag = YES;
 
 static BOOL DPIsAutoPlayOpen(id self, SEL _cmd) {
-    if ([DPManager shared].autoPlayEnabled) return YES;
+    if (DPAutoPlayEnabledFlag) return YES;
     return DPOrigIsAutoPlayOpen ? DPOrigIsAutoPlayOpen(self, _cmd) : NO;
 }
 
 static BOOL DPHasAutoPlaySwitch(id self, SEL _cmd) {
-    if ([DPManager shared].autoPlayEnabled) return YES;
+    if (DPAutoPlayEnabledFlag) return YES;
     return DPOrigHasAutoPlaySwitch ? DPOrigHasAutoPlaySwitch(self, _cmd) : NO;
 }
 
@@ -144,6 +139,7 @@ static void DPInstallNativeAutoPlayHook(void) {
     NSNumber *savedPlay = [defaults objectForKey:kDPAutoPlayKey];
     self.autoPiPEnabled = savedPiP ? savedPiP.boolValue : YES;
     self.autoPlayEnabled = savedPlay ? savedPlay.boolValue : YES;
+    DPAutoPlayEnabledFlag = self.autoPlayEnabled;
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(appWillResignActive)
@@ -346,6 +342,7 @@ static const void *kDPGestureAttachedKey = &kDPGestureAttachedKey;
 
 - (void)autoPlaySwitchChanged:(UISwitch *)sw {
     self.autoPlayEnabled = sw.isOn;
+    DPAutoPlayEnabledFlag = sw.isOn;
     [[NSUserDefaults standardUserDefaults] setBool:sw.isOn forKey:kDPAutoPlayKey];
     [self updateAutoPlayTimer];
 }
