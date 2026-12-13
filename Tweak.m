@@ -29,6 +29,7 @@ static NSString *const kDPAutoPlayKey = @"douyinpip_autoplay_enabled";
 @property (nonatomic, strong) DPWindow *window;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, strong) UIView *settingsDim;
+@property (nonatomic, strong) UITapGestureRecognizer *settingsDimTapGesture;
 @property (nonatomic, strong) UISwitch *autoPiPSwitch;
 @property (nonatomic, strong) UISwitch *autoPlaySwitch;
 @property (nonatomic, strong) AVPictureInPictureController *pipController;
@@ -153,6 +154,7 @@ static const void *kDPGestureAttachedKey = &kDPGestureAttachedKey;
     dim.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(hideSettings)];
     tap.delegate = self;
+    self.settingsDimTapGesture = tap;
     [dim addGestureRecognizer:tap];
 
     CGFloat cardWidth = MIN(bounds.size.width - 60, 300);
@@ -212,8 +214,11 @@ static const void *kDPGestureAttachedKey = &kDPGestureAttachedKey;
 // 设置面板的遮罩点按只在直接点中遮罩本身时关闭；
 // 点卡片、开关或「完成」按钮时触摸的 view 不是遮罩，不关闭，
 // 免得拨开关时面板被误关（1.1.0 的问题，开关状态本身会保存）。
+// 注意：双指双击开设置的手势 delegate 也是 self，必须放行，
+// 否则它的触摸 view 不是遮罩、会被这里挡掉，设置永远打不开（1.2.0 的问题）。
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
        shouldReceiveTouch:(UITouch *)touch {
+    if (gestureRecognizer != self.settingsDimTapGesture) return YES;
     return touch.view == self.settingsDim;
 }
 
